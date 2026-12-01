@@ -365,4 +365,7 @@ footer a { text-decoration: none; color: #706479; }
 .check-breakdown { margin-top: 12px; }
 .check-breakdown h4 { margin: 0 0 6px; font-size: 12px; }
 .check-breakdown p { margin: 0; font-size: 12px; }
+.tool-calls-box { margin-top: 12px; }
+.tool-calls-box h4 { margin: 0 0 6px; font-size: 12px; }
+.tool-calls-box p, .tool-calls-box > small { margin: 4px 0 0; font-size: 12px; display: block; }
 .check-breakdown th .lat-dot { margin-right: 6px; }

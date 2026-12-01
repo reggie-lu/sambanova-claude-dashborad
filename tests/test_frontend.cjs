@@ -254,6 +254,26 @@ test('latency timeline survives malformed, empty and live data', async () => {
     breakdown_ms: {auto_check: 3000, tool: 1000, generation: 500}, auto_check: {checked: 1, checked_p50_ms: 4000, unchecked: 0, measured: 1, check_p50_ms: 3000}}}}});
   assert(proxied.includes('of which auto-mode check 75%'), 'with the proxy the share is the check itself');
   assert.equal(run('pctOf(B, "tool")', {B: {auto_check: 3000, tool: 1000}}), '100%');
+  // The breakdown follows the timeline window: generation early, tool calls in the last 15 minutes.
+  const windowSession = {id: 'w', latency: {subagents: [], main: {...stream('Main agent', [[0, 1e6, 0, 0], [1.1e6, 9e5, 4, 1]]),
+    breakdown_ms: {generation: 1e6, tool: 9e5}}}};
+  const whole = run('timelineViews.set("kw", {win: "all", collapse: true}); latencyBox(S, "kw")', {S: windowSession});
+  assert(whole.includes('<b>Whole session</b>') && whole.includes('Generating <b>16m 40s</b> <small>53%</small>'), whole.match(/Generating <b>[^/]*/)?.[0]);
+  const recent = run('timelineViews.set("kw", {win: "900000", collapse: true}); latencyBox(S, "kw")', {S: windowSession});
+  assert(recent.includes('<b>Last 15 min</b>'), 'bar is labelled with the window');
+  assert(recent.includes('Tool calls <b>15m 0s</b> <small>100%</small>'), recent.match(/Tool calls <b>[^/]*/)?.[0]);
+  assert(recent.includes('Generating <b>0 ms</b> <small>0%</small>') || recent.includes('<small>0%</small>'), 'generation drops out of the window');
+  assert(recent.includes('Bottleneck</span><b>Tool calls'));
+  // Tool calls in the window, grouped by program, slowest first; calls outside the window drop out.
+  const calls = {start_ms: 1e12, labels: [['Bash', 'mv'], ['Bash', 'rm'], ['Read', ''], ['Bash', '<b>x</b>']], approvals: [], truncated: false,
+    rows: [[0, 5000, 2, null, 2], [1.2e6, 3000, 0, 2500, 1], [1.3e6, 1000, 0, null, 2], [1.5e6, 9000, 1, 8000, 1], [1.6e6, 10, 3, null, 2]]};
+  const grouped = run('windowToolCalls(T, 1e12 + 1.1e6, 1e12 + 2e6)', {T: calls});
+  assert.equal(JSON.stringify(grouped.map((g) => [g.command, g.count, g.total])), JSON.stringify([['rm', 1, 9000], ['mv', 2, 4000], ['<b>x</b>', 1, 10]]));
+  assert.equal(grouped[1].check, 2500);
+  const toolBox = run('toolCallsBox(T, 1e12 + 1.1e6, 1e12 + 2e6, "Last 15 min")', {T: calls});
+  assert(toolBox.includes('<code>rm</code>') && toolBox.includes('4 calls') && !toolBox.includes('<b>x</b>') && toolBox.includes('1 checked'), toolBox);
+  assert(run('toolCallsBox(T, 0, 1, "Last hour")', {T: calls}).includes('No tool calls in this window'));
+  assert.equal(run('toolCallsBox(undefined, 0, 1, "x")'), '');
   assert.equal(run('checkShare({tool: 1000}, false)'), '');
   assert.equal(run('checkBreakdown(null)'), '');
   const hint = run('checkBreakdown(C)', {C: {checked: 4, checked_p50_ms: 15000, measured: 0}});

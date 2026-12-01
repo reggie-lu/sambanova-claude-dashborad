@@ -235,16 +235,68 @@ function buildAxis(lanes, from, to, collapse) {
   return {x, pieces};
 }
 
-function timelineBox(session, disclosureKey) {
+// The window picked above the timeline, shared by the timeline and the breakdown under it.
+function timelineWindow(session, disclosureKey) {
   const latency = session.latency;
   const streams = [latency?.main, ...(latency?.subagents || [])].filter((stream) => stream?.timeline
     && Number.isFinite(stream.timeline.start_ms) && Number.isFinite(stream.timeline.end_ms));
-  if (!streams.length) return "";
+  if (!streams.length) return null;
   const live = Boolean(latency.main?.timeline?.live);
   const view = timelineViews.get(disclosureKey) || {win: live ? "900000" : "all", collapse: true};
   const end = Math.max(...streams.map((stream) => stream.timeline.end_ms));
   const sessionStart = Math.min(...streams.map((stream) => stream.timeline.start_ms));
   const from = view.win === "all" ? sessionStart : Math.max(sessionStart, end - Number(view.win));
+  return {streams, live, view, end, from};
+}
+
+// Per-part totals for the stretch of a stream's timeline between from and to.
+function windowBreakdown(stream, from, to) {
+  const totals = {};
+  for (const seg of laneSegments(stream)) {
+    const overlap = Math.min(seg.end, to) - Math.max(seg.start, from);
+    if (overlap > 0) totals[seg.category] = (totals[seg.category] || 0) + overlap;
+  }
+  return totals;
+}
+
+// Tool calls that overlap the window, grouped by tool and program (mv, rm, git push), slowest first.
+function windowToolCalls(calls, from, to) {
+  if (!calls || !Array.isArray(calls.rows)) return [];
+  const groups = new Map();
+  for (const row of calls.rows) {
+    if (!Array.isArray(row) || !Number.isFinite(row[0]) || !Number.isFinite(row[1]) || row[1] < 0) continue;
+    const start = calls.start_ms + row[0];
+    const overlap = Math.min(start + row[1], to) - Math.max(start, from);
+    if (overlap <= 0 && !(row[1] === 0 && start >= from && start <= to)) continue;
+    const [tool, command] = calls.labels?.[row[2]] || ["tool", ""];
+    const key = `${tool}\u0000${command}`;
+    const group = groups.get(key) || {tool, command, count: 0, total: 0, durations: [], check: 0, checked: 0};
+    group.count += 1;
+    group.total += Math.max(overlap, 0);
+    group.durations.push(row[1]);
+    if (Number.isFinite(row[3])) { group.check += row[3]; group.checked += 1; }
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((group) => {
+    const sorted = group.durations.sort((a, b) => a - b);
+    return {...group, p50: sorted[Math.ceil(sorted.length / 2) - 1], max: sorted[sorted.length - 1]};
+  }).sort((a, b) => b.total - a.total);
+}
+
+function toolCallsBox(calls, from, to, scope) {
+  const groups = windowToolCalls(calls, from, to);
+  if (!groups.length) return calls ? `<div class="tool-calls-box"><h4>Tool calls · ${escapeHtml(scope)}</h4><p class="subtle">No tool calls in this window.</p></div>` : "";
+  const shown = groups.slice(0, 15);
+  const total = groups.reduce((sum, group) => sum + group.count, 0);
+  const rows = shown.map((group) => `<tr><th scope="row">${escapeHtml(group.tool)}</th><td>${group.command ? `<code>${escapeHtml(group.command)}</code>` : "—"}</td><td>${ints(group.count)}</td><td>${durationText(group.total)}</td><td>${durationText(group.p50)}</td><td>${durationText(group.max)}</td><td>${group.checked ? `${durationText(group.check)}<small> · ${ints(group.checked)} checked</small>` : "—"}</td></tr>`).join("");
+  return `<div class="tool-calls-box"><h4>Tool calls · ${escapeHtml(scope)} · ${ints(total)} calls${calls.truncated ? " · older calls not kept" : ""}</h4><div class="table-scroll"><table class="latency-table"><thead><tr><th scope="col">Tool</th><th scope="col">Command</th><th scope="col">Calls</th><th scope="col">Time in window</th><th scope="col">p50</th><th scope="col">Slowest</th><th scope="col">Safety check</th></tr></thead><tbody>${rows}</tbody></table></div>${groups.length > shown.length ? `<small class="subtle">${groups.length - shown.length} more kinds of call not shown</small>` : ""}</div>`;
+}
+
+function timelineBox(session, disclosureKey) {
+  const latency = session.latency;
+  const win = timelineWindow(session, disclosureKey);
+  if (!win) return "";
+  const {streams, live, view, end, from} = win;
   // The main agent always shows; subagents only when they did something in the window.
   const visible = streams.map((stream) => [stream, laneSegments(stream)])
     .filter(([stream, segs], index) => index === 0 || segs.some((seg) => seg.category !== "idle" && seg.end > from && seg.start < end));
@@ -319,7 +371,11 @@ function latencyBox(session, disclosureKey) {
   const latency = session.latency;
   if (!latency) return "";
   const main = latency.main;
-  const breakdown = main.breakdown_ms;
+  const win = timelineWindow(session, disclosureKey);
+  const windowed = Boolean(win && win.view.win !== "all" && main.timeline);
+  const breakdown = windowed ? windowBreakdown(main, win.from, win.end) : main.breakdown_ms;
+  const scope = windowed ? (WINDOWS.find(([value]) => value === win.view.win)?.[1] || "Window") : "Whole session";
+  const cut = windowed && main.timeline.truncated && main.timeline.start_ms + (main.timeline.segments[0]?.[0] || 0) > win.from;
   const active = activeMs(breakdown);
   const bottleneck = active > 0 ? LATENCY_PARTS.reduce((best, part) => partMs(breakdown, part[0]) > partMs(breakdown, best[0]) ? part : best) : [null, "—"];
   const approvals = main.approvals;
@@ -328,11 +384,12 @@ function latencyBox(session, disclosureKey) {
   const requests = [...(main.requests || [])].reverse().map((request) => `<tr><td>${escapeHtml(timeOfDay(request.request_ms ?? request.end_ms))}</td><td>${escapeHtml(request.model)}</td><td>${request.ttft_ms == null ? "—" : `${request.ttft_measured ? "" : "≤ "}${durationText(request.ttft_ms)}`}</td><td>${durationText(request.generation_ms)}</td><td>${ints(request.output_tokens)}</td><td>${rate(request.tokens_per_s)}</td><td>${request.input_tokens ? `${(request.cache_read_tokens / request.input_tokens * 100).toFixed(0)}%` : "—"}</td><td>${request.server ? `${durationText(request.server.upstream_ttft_ms)}${request.server.server_ttft_ms != null ? ` · server ${durationText(request.server.server_ttft_ms)}` : ""}` : "—"}</td><td>${request.tools.length ? `${escapeHtml(request.tools.join(", "))} · ${durationText(request.tool_ms)}` : "—"}</td></tr>`).join("");
   const openKey = `${disclosureKey}-latency`;
   return `<section class="latency-box" aria-label="Where the time went">
-    <div class="timing-heading"><h3>Where the time went</h3><span>${durationText(active)} active · ${durationText(breakdown.idle)} idle between turns</span></div>
+    <div class="timing-heading"><h3>Where the time went</h3><span>${windowed ? `${escapeHtml(scope)} · ` : ""}${durationText(active)} active · ${durationText(breakdown.idle)} idle between turns</span></div>
     ${timelineBox(session, disclosureKey)}
     <div class="latency-legend">${LATENCY_PARTS.map(([key, name, help]) => `<span title="${escapeHtml(help)}"><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name} <b>${durationText(partMs(breakdown, key))}</b> <small>${pctOf(breakdown, key)}</small>${key === "tool" ? checkShare(breakdown, main.auto_check?.measured > 0) : ""}</span>`).join("")}</div>
-    <div class="tl-head"><b>Whole session</b><span class="subtle">Main agent active time by share</span></div>
+    <div class="tl-head"><b>${escapeHtml(scope)}</b><span class="subtle">Main agent active time by share${windowed ? " · follows the timeline window" : ""}${cut ? " · older activity not kept, so this covers less than the window" : ""}</span></div>
     ${latencyBar(breakdown, "Main agent active time")}
+    ${toolCallsBox(main.tool_calls, win ? win.from : -Infinity, win ? win.end : Infinity, scope)}
     <div class="latency-stats">
       <div><span>Bottleneck</span><b>${escapeHtml(bottleneck[1])}</b><small>${bottleneck[0] ? `${pctOf(breakdown, bottleneck[0])} of active time` : "No active time recorded"}</small></div>
       <div><span>Time to first token</span><b>${durationText(main.ttft_p50_ms)}</b><small>p50 · p90 ${durationText(main.ttft_p90_ms)} · ${main.ttft_samples} measured</small></div>

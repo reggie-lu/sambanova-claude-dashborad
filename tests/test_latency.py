@@ -228,5 +228,20 @@ class UnloggedUsageTests(unittest.TestCase):
         self.assertIsNone(app.unlogged_usage([("Main agent", session())]))
 
 
+class CommandNameTests(unittest.TestCase):
+    def test_names_the_program_not_its_arguments(self):
+        from latency import command_name
+        self.assertEqual(command_name("mv a.txt b.txt"), "mv")
+        self.assertEqual(command_name("cd /tmp/x && rm -rf build"), "rm")
+        self.assertEqual(command_name("FOO=1 git push origin main"), "git push")
+        self.assertEqual(command_name("sudo rm /etc/x"), "rm")
+        self.assertEqual(command_name("cd /tmp"), None)
+        self.assertEqual(command_name('DIR=$(mktemp -d /tmp/x.XXXX) && echo "$DIR"'), "mktemp")
+        self.assertEqual(command_name("[ -d build ] && ls build"), "test")
+        self.assertEqual(command_name("until curl -s localhost:8000; do sleep 2; done"), "until loop")
+        self.assertEqual(command_name(None), None)
+
+
 if __name__ == "__main__":
     unittest.main()
+
