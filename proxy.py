@@ -14,13 +14,24 @@ Fast safety check: a request for a model named `<model>-check` (set
 CLAUDE_CODE_AUTO_MODE_MODEL=GLM-5.3-check) is sent as `<model>` with
 output_config.effort "low", so auto mode's check answers without a long reasoning pass.
 Only those requests change; the main loop passes through as is.
+
+Prefix match: for each request the record notes where it first differs from the previous
+request of the same kind (main loop or check) in the same session, as a position only
+(part, index, character offset). The previous request is kept in memory, never written.
+
+Effort experiment (--shadow-effort N, off by default): after a real safety check finishes,
+the same check is sent twice more in random order, once at low effort and once with the
+client's own output_config (Claude Code's default), and only timing and token counts are
+written to data/experiments.jsonl. The responses are discarded. Stops after N pairs.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import http.client
 import json
 import os
+import random
 import re
 import ssl
 import sys
@@ -34,6 +45,7 @@ from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 PROXY_LOG = Path(os.environ.get("COST_LENS_PROXY_LOG", BASE_DIR / "data" / "proxy_requests.jsonl"))
+EXPERIMENT_LOG = Path(os.environ.get("COST_LENS_EXPERIMENT_LOG", BASE_DIR / "data" / "experiments.jsonl"))
 ALLOWED_UPSTREAMS = ("sambanova.ai", "anthropic.com")
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
               "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
@@ -47,7 +59,12 @@ STANDARD_USAGE = {"input_tokens", "output_tokens", "cache_read_input_tokens",
 TIMING_HEADER = re.compile(r"time|latency|duration|queue", re.I)
 SESSION_HEADER = "x-claude-code-session-id"
 CHECK_SUFFIX = "-check"
+CHECK_MAX_TOKENS = (2112, 10240)  # what Claude Code's auto-mode check asks for
+PREFIX_PARTS = ("tools", "system", "messages")  # the order the model reads them
+MAX_REMEMBERED = 64
 _write_lock = threading.Lock()
+_previous_lock = threading.Lock()
+_previous: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def upstream_for(path: str) -> tuple[str, str] | None:
@@ -147,6 +164,23 @@ def _count_cache_markers(value: Any, depth: int = 0) -> int:
     return 0
 
 
+def _cache_ttls(value: Any, found: dict[str, int], depth: int = 0) -> dict[str, int]:
+    """How long each cache marker asks to be kept ("5m" when unset); settings only."""
+    if depth > 12:
+        return found
+    if isinstance(value, dict):
+        marker = value.get("cache_control")
+        if isinstance(marker, dict):
+            ttl = marker.get("ttl") if isinstance(marker.get("ttl"), str) else "5m"
+            found[ttl[:8]] = found.get(ttl[:8], 0) + 1
+        for item in value.values():
+            _cache_ttls(item, found, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _cache_ttls(item, found, depth + 1)
+    return found
+
+
 def request_settings(request: Any) -> dict[str, Any]:
     """How the client asked: output limit, thinking, effort, tools, cache markers.
     Records settings only, never prompt text, tool definitions or schemas."""
@@ -169,6 +203,9 @@ def request_settings(request: Any) -> dict[str, Any]:
     if isinstance(request.get("messages"), list):
         settings["messages"] = len(request["messages"])
     settings["cache_markers"] = _count_cache_markers({key: request.get(key) for key in ("system", "messages", "tools")})
+    ttls = _cache_ttls({key: request.get(key) for key in ("system", "messages", "tools")}, {})
+    if ttls:
+        settings["cache_ttls"] = ttls
     return settings
 
 
@@ -204,18 +241,146 @@ def fast_check(request_json: Any) -> bool:
     return True
 
 
+def _first_difference(old: Any, new: Any, path: str, depth: int = 0) -> dict[str, Any] | None:
+    """Where `new` first stops matching `old`, as a position only (never the text)."""
+    if old == new:
+        return None
+    if depth < 8 and isinstance(old, list) and isinstance(new, list):
+        for index, (a, b) in enumerate(zip(old, new)):
+            found = _first_difference(a, b, f"{path}[{index}]", depth + 1)
+            if found:
+                return found
+        if len(old) == len(new):
+            return None
+        return {"at": f"{path}[{min(len(old), len(new))}]", "change": "appended" if len(new) > len(old) else "removed"}
+    if depth < 8 and isinstance(old, dict) and isinstance(new, dict):
+        for key in sorted(set(old) | set(new), key=lambda k: (k == "cache_control", str(k))):
+            if key == "cache_control":
+                continue  # a moved marker is not a content change
+            found = _first_difference(old.get(key), new.get(key), f"{path}.{key}", depth + 1)
+            if found:
+                return found
+        return None
+    if isinstance(old, str) and isinstance(new, str):
+        offset = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+        change = "appended" if offset == len(old) else "edited"
+        return {"at": path, "change": change, "offset": offset, "old_chars": len(old), "new_chars": len(new)}
+    return {"at": path, "change": "replaced"}
+
+
+def prefix_match(session: str | None, kind: str, request_json: Any) -> dict[str, Any] | None:
+    """Compare with the previous request of this kind in this session, then remember this one."""
+    if not session or not isinstance(request_json, dict):
+        return None
+    current = {part: request_json.get(part) for part in PREFIX_PARTS}
+    with _previous_lock:
+        previous = _previous.pop((session, kind), None)
+        _previous[(session, kind)] = current
+        while len(_previous) > MAX_REMEMBERED:
+            _previous.pop(next(iter(_previous)))
+    if previous is None:
+        return None
+    for part in PREFIX_PARTS:
+        found = _first_difference(previous[part], current[part], part)
+        if found:
+            return found
+    return {"at": None, "change": "same"}
+
+
+def timed_request(connection_factory: Any, path: str, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+    """Send one request and read the whole response, keeping only timing and token counts."""
+    timer = StreamTimer()
+    connection = connection_factory()
+    result: dict[str, Any] = {}
+    try:
+        connection.request("POST", path, body=body, headers=headers)
+        sent = now_ms()
+        response = connection.getresponse()
+        headers_at = now_ms()
+        if "text/event-stream" in (response.getheader("Content-Type") or ""):
+            while chunk := response.read1(65536):
+                timer.feed(chunk, now_ms())
+        else:
+            payload = response.read()
+            timer.first_byte_ms = now_ms()
+            timer.finish_json(payload)
+        result = {"status": response.status, "upstream_sent_ms": sent, "headers_ms": headers_at,
+                  "first_token_ms": timer.first_token_ms, "end_ms": now_ms(), "error": timer.error}
+    except (OSError, http.client.HTTPException) as exc:
+        result = {"status": None, "error": type(exc).__name__, "end_ms": now_ms()}
+    finally:
+        connection.close()
+    result["usage"] = {key: timer.usage.get(key) for key in (
+        "input_tokens", "output_tokens", "cache_read_input_tokens") if key in timer.usage}
+    return result
+
+
+def effort_arm(request_json: dict[str, Any], client_config: Any, arm: str) -> dict[str, Any]:
+    """The same request with only output_config changed: "low" effort, or the client's own."""
+    body = copy.deepcopy(request_json)
+    if arm == "low":
+        body["output_config"] = {**(client_config if isinstance(client_config, dict) else {}), "effort": "low"}
+    elif isinstance(client_config, dict):
+        body["output_config"] = copy.deepcopy(client_config)
+    else:
+        body.pop("output_config", None)
+    return body
+
+
+def shadow_effort_pair(send: Any, request_json: dict[str, Any], client_config: Any,
+                       meta: dict[str, Any], log_path: Path) -> None:
+    """One paired trial: both arms back to back, in random order, right after the real check."""
+    pair = str(uuid.uuid4())
+    arms = ["low", "default"]
+    random.shuffle(arms)
+    for order, arm in enumerate(arms):
+        result = send(json.dumps(effort_arm(request_json, client_config, arm)).encode())
+        write_record({"experiment": "check-effort", "pair": pair, "order": order, "arm": arm,
+                      "recorded_at": datetime.now(timezone.utc).isoformat(), **meta, **result}, log_path)
+
+
 def make_handler(log_path: Path, connect_to: tuple[str, int] | None = None,
-                 scheme: str = "https") -> type[BaseHTTPRequestHandler]:
+                 scheme: str = "https", shadow_effort: int = 0,
+                 experiment_log: Path = EXPERIMENT_LOG) -> type[BaseHTTPRequestHandler]:
     """`connect_to` and `scheme` redirect the connection itself; tests use a local fake upstream."""
+    shadow = {"left": shadow_effort, "lock": threading.Lock(), "slot": threading.Semaphore(1)}
+
+    def start_shadow(host: str, path: str, headers: dict[str, str], request_json: dict[str, Any],
+                     client_config: Any, meta: dict[str, Any]) -> threading.Thread | None:
+        with shadow["lock"]:
+            if shadow["left"] <= 0 or not shadow["slot"].acquire(blocking=False):
+                return None  # budget spent, or a pair is still running: skip, never queue
+            shadow["left"] -= 1
+
+        def factory() -> Any:
+            connection_class = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            kwargs: dict[str, Any] = {"timeout": 600}
+            if scheme == "https":
+                kwargs["context"] = ssl.create_default_context()
+            connect_host, connect_port = connect_to or (host, None)
+            return connection_class(connect_host, connect_port, **kwargs)
+
+        def run() -> None:
+            try:
+                shadow_effort_pair(lambda body: timed_request(factory, path, headers, body),
+                                   request_json, client_config, meta, experiment_log)
+            finally:
+                shadow["slot"].release()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        shadow_threads: list[threading.Thread] = []  # tests wait on these
 
         def log_message(self, *args: Any) -> None:  # keep the terminal quiet
             pass
 
         def do_GET(self) -> None:
             if self.path == "/status":  # lets launchers find a running proxy
-                payload = json.dumps({"fast_check": True}).encode()
+                payload = json.dumps({"fast_check": True, "shadow_effort_left": shadow["left"]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -247,7 +412,12 @@ def make_handler(log_path: Path, connect_to: tuple[str, int] | None = None,
             except ValueError:
                 request_json = {}
             headers = {name: value for name, value in self.headers.items() if name.lower() not in DROP_REQUEST}
+            client_config = copy.deepcopy(request_json.get("output_config")) if isinstance(request_json, dict) else None
             checked = fast_check(request_json)
+            settings = request_settings(request_json)
+            kind = "check" if checked or settings.get("max_tokens") in CHECK_MAX_TOKENS else "main"
+            session = self.headers.get(SESSION_HEADER)
+            matched = prefix_match(session, kind, request_json) if path.startswith("/v1/messages") else None
             if checked:
                 body = json.dumps(request_json).encode()
             connection_class = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -262,9 +432,9 @@ def make_handler(log_path: Path, connect_to: tuple[str, int] | None = None,
                 "received_ms": received, "upstream_host": host, "path": path.split("?")[0],
                 "method": self.command, "request_model": request_json.get("model") if isinstance(request_json, dict) else None,
                 "stream": bool(isinstance(request_json, dict) and request_json.get("stream")),
-                "request_bytes": len(body), "claude_session_id": self.headers.get(SESSION_HEADER),
-                "request_settings": request_settings(request_json),
-                "fast_check": checked,
+                "request_bytes": len(body), "claude_session_id": session,
+                "request_settings": settings, "kind": kind,
+                "fast_check": checked, "prefix_match": matched,
             }
             replied = False
             try:
@@ -328,6 +498,11 @@ def make_handler(log_path: Path, connect_to: tuple[str, int] | None = None,
                 connection.close()
                 if record["path"].startswith("/v1/messages"):
                     write_record(record, log_path)
+                if checked and shadow["left"] > 0 and record.get("status") == 200:
+                    thread = start_shadow(host, path, headers, request_json, client_config,
+                                          {"session": session, "real_record": record["id"]})
+                    if thread:
+                        Handler.shadow_threads.append(thread)
 
     return Handler
 
@@ -347,12 +522,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--output", type=Path, default=PROXY_LOG)
+    parser.add_argument("--shadow-effort", type=int, default=int(os.environ.get("SNCC_SHADOW_EFFORT") or 0),
+                        metavar="N", help="effort experiment: re-send N real checks at low and default effort")
     args = parser.parse_args(argv)
-    server = ProxyServer((args.host, args.port), make_handler(args.output))
+    server = ProxyServer((args.host, args.port), make_handler(
+        args.output, shadow_effort=args.shadow_effort))
     print(f"Cost Lens timing proxy on http://{args.host}:{args.port}/via/<provider host>")
     print(f"  export ANTHROPIC_BASE_URL=http://{args.host}:{args.port}/via/api.sambanova.ai")
     print(f"  records → {args.output}")
     print(f"  fast check: CLAUDE_CODE_AUTO_MODE_MODEL=<model>{CHECK_SUFFIX} → <model> at low effort")
+    if args.shadow_effort:
+        print(f"  effort experiment: {args.shadow_effort} paired checks → {EXPERIMENT_LOG}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
