@@ -124,7 +124,7 @@ function timingBox(session, disclosureKey = session.id || "timing") {
 const LATENCY_PARTS = [
   ["first_token", "Waiting for first token", "Request sent until the first token arrived: network, provider queue and prefill combined"],
   ["generation", "Generating", "First token until the response finished streaming"],
-  ["tool", "Tool calls", "From the tool call until its result came back: auto mode's safety check, when there is one, plus the command itself. The darker share is the check: exact with the timing proxy, otherwise the whole of each checked call"],
+  ["tool", "Tool calls", "From the tool call until its result came back: auto mode's safety check, when there is one, plus the command itself. The darker share is the check, as timed by the timing proxy; checked calls it didn't see (no proxy, or Claude Opus) count as the command"],
   ["approval", "Waiting for your approval", "Tool calls you approved by hand, from request to result"],
   ["overhead", "Claude Code overhead", "Inside a turn but outside model and tool time: hooks, context assembly, retries"],
 ];
@@ -404,7 +404,7 @@ function latencyBox(session, disclosureKey) {
     <details class="timing-details" data-disclosure="${escapeHtml(openKey)}" ${disclosureStates.get(openKey) ? "open" : ""}><summary>Tools, requests and how this is measured</summary>
       ${tools ? `<div class="table-scroll"><table class="latency-table"><thead><tr><th scope="col">Tool</th><th scope="col">Calls</th><th scope="col">Total</th><th scope="col">p50</th><th scope="col">Slowest</th></tr></thead><tbody>${tools}</tbody></table></div>` : ""}
       <div class="table-scroll latency-requests" data-scroll="latency-${escapeHtml(disclosureKey)}"><table class="latency-table"><thead><tr><th scope="col">Sent</th><th scope="col">Model</th><th scope="col">First token</th><th scope="col">Generating</th><th scope="col">Output</th><th scope="col">Speed</th><th scope="col">Cached</th><th scope="col">Upstream first token</th><th scope="col">Tools</th></tr></thead><tbody>${requests}</tbody></table></div>
-      <p class="timing-note">Measured by the client from Claude Code's own log timestamps; each instant counts once, using the order in the legend. Time to first token combines network, provider queue and prefill; Claude Code doesn't record the provider's server-side split. "≤" marks responses that began with text, where only an upper bound is known. Tool calls run from the call until the result came back, including auto mode's safety check, which is a model request Claude Code doesn't log; the darker share marks checked calls, and the timing proxy times the check on its own. Totals per tool add overlapping calls; the bar does not.</p>
+      <p class="timing-note">Measured by the client from Claude Code's own log timestamps; each instant counts once, using the order in the legend. Time to first token combines network, provider queue and prefill; Claude Code doesn't record the provider's server-side split. "≤" marks responses that began with text, where only an upper bound is known. Tool calls run from the call until the result came back, including auto mode's safety check, which is a model request Claude Code doesn't log; the darker share is that check where the timing proxy timed it; checked calls it didn't see count as the command. Totals per tool add overlapping calls; the bar does not.</p>
     </details>
   </section>`;
 }

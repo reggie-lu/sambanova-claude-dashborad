@@ -64,8 +64,8 @@ class LatencyTests(unittest.TestCase):
         breakdown = result["breakdown_ms"]
         self.assertEqual(breakdown["first_token"], 2000 + 1500 - 0)  # 1-3 s, and 10.5-12 s bounded
         self.assertEqual(breakdown["generation"], 3000)
-        self.assertEqual(breakdown["auto_check"], 4000)  # Bash cleared by auto mode: check + run
-        self.assertEqual(breakdown["tool"], 0)
+        self.assertEqual(breakdown["auto_check"], 0)  # cleared by auto mode, but no timed check
+        self.assertEqual(breakdown["tool"], 4000)  # so the whole call counts as the command
         self.assertEqual(breakdown["overhead"], 1000 + 500)  # 0-1 s and 10-10.5 s inside the turn
         self.assertEqual(breakdown["idle"], 30000)  # after the turn until the next prompt
         self.assertEqual(sum(breakdown.values()), result["span_ms"])
@@ -96,7 +96,7 @@ class LatencyTests(unittest.TestCase):
         parts = [(t["categories"][category], t["labels"][label], duration)
                  for _, duration, category, label in t["segments"]]
         self.assertEqual(parts[:5], [("overhead", "", 1000), ("first_token", "GLM-5.3", 2000),
-                                     ("generation", "GLM-5.3", 3000), ("auto_check", "Bash", 4000),
+                                     ("generation", "GLM-5.3", 3000), ("tool", "Bash", 4000),
                                      ("overhead", "", 500)])
         self.assertEqual(parts[-1], ("idle", "", 30000))
         self.assertEqual(sum(duration for _, duration, _, _ in t["segments"]), result["span_ms"])
@@ -175,7 +175,8 @@ class AutoModeCheckTests(unittest.TestCase):
         records = [dict(record, sessionId="s1") for record in session()]
         proxy = {**proxied("m1", 6.5, 7.5), **proxied("other", 6.5, 7.5, session_id="s2")}
         result = stream_latency(records, "Main agent", proxy)
-        self.assertEqual(result["breakdown_ms"]["auto_check"], 4000)  # unmeasured: check + run
+        self.assertEqual(result["breakdown_ms"]["auto_check"], 0)  # unmeasured: counted as the command
+        self.assertEqual(result["breakdown_ms"]["tool"], 4000)
         self.assertEqual(result["auto_check"]["measured"], 0)
 
     def test_summary_compares_checked_calls_with_same_tools_that_skipped_it(self):
@@ -201,7 +202,7 @@ class AutoModeCheckTests(unittest.TestCase):
         proxy = {"a": None, "b": {"received_ms": "x", "end_ms": 5}, "c": {"received_ms": 9e12, "end_ms": 1},
                  "d": {"received_ms": True, "end_ms": float("nan")}}
         result = stream_latency(session(), "Main agent", proxy)
-        self.assertEqual(result["breakdown_ms"]["auto_check"], 4000)
+        self.assertEqual((result["breakdown_ms"]["auto_check"], result["breakdown_ms"]["tool"]), (0, 4000))
 
 
 class UnloggedUsageTests(unittest.TestCase):

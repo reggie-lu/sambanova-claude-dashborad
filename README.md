@@ -280,7 +280,10 @@ request (first-token wait plus generation) on the session's provider, and Claude
 doesn't write it to the transcript. With a slow first token, it dominates tool time:
 in one GLM-5.3 session, auto-checked calls took 18.8 s p50 while calls of the same tools
 allowed by a rule took 44 ms. The transcript alone can't tell the check apart from the
-command's run, so without the proxy the darker share is the whole checked call, and the **Auto-mode check** stat
+command's run, so the darker share shows only checks the proxy timed; a checked call without one
+(no proxy running, or Claude Opus, whose check runs at Anthropic) counts as plain tool time.
+Counting the whole call as check time instead overstated the check several-fold on days
+with Opus. The **Auto-mode check** stat
 compares checked calls with calls of the same tools that skipped the check. Under the
 timing proxy below, the classifier requests are logged, so the check is timed exactly
 (proxied requests with no matching transcript response, inside the tool call) and the

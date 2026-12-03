@@ -19,9 +19,10 @@ from timing import timestamp_ms
 
 # Higher priority wins where intervals overlap, so every instant counts once.
 # "auto_check": a tool call cleared by auto mode's safety classifier. The classifier is
-# an extra model request Claude Code does not log, so without the timing proxy the
-# check and the command's own run are one interval; with it, the check is timed exactly
-# and the rest of the interval stays "tool".
+# an extra model request Claude Code does not log. Only checks the timing proxy saw are
+# counted here, timed exactly, with the rest of the call as "tool". A checked call with no
+# proxy-timed check counts as "tool" entirely: counting all of it as check time (command
+# run included) overstated the check, e.g. on days with Claude Opus, checked out of sight.
 CATEGORIES = ["generation", "first_token", "approval", "auto_check", "tool", "overhead", "idle"]
 PRIORITY = {name: index for index, name in enumerate(CATEGORIES)}
 
@@ -488,8 +489,9 @@ def stream_latency(records: list[dict[str, Any]], label: str,
                                        "output_tokens": call["output_tokens"]} for call in checks]
                     models = [call["model"] for call in checks]
                     tool["check_model"] = max(dict.fromkeys(models), key=models.count)
-                else:
-                    intervals.append((started, ended, "auto_check", tool["name"]))
+                else:  # check not seen by the proxy (e.g. Claude Opus, checked at Anthropic): the
+                    # check's share is unknown, so count the call as a command rather than as all check
+                    intervals.append((started, ended, "tool", tool["name"]))
         request["tools"] = [tool["name"] for tool in tools[-len(request["tool_uses"]):]] if request["tool_uses"] else []
         request["tool_ms"] = sum(tool["duration_ms"] or 0 for tool in tools[-len(request["tool_uses"]):]) if request["tool_uses"] else 0
         del request["tool_uses"], request["tool_commands"]
