@@ -4,19 +4,26 @@ Claude Code logs when each API request is sent (`api-request`), when each respon
 content block finishes (assistant records), how long thinking and tool-input blocks
 streamed, when each tool result arrived, who approved it, and each turn's duration.
 That is enough to split wall-clock time into model wait, generation, tools, Claude
-Code overhead, and idle time. Server-side queue, prefill, and network time are not
+Code overhead, and idle time. Tool calls cleared by auto mode's safety classifier
+are kept apart ("auto_check"), since the classifier is itself a model request. Server-side queue, prefill, and network time are not
 logged, so time to first token here is what the client observed: all three combined,
 unless the local timing proxy (proxy.py) recorded the request, which adds the split.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any
 
 from timing import timestamp_ms
 
 # Higher priority wins where intervals overlap, so every instant counts once.
-CATEGORIES = ["generation", "first_token", "approval", "tool", "overhead", "idle"]
+# "auto_check": a tool call cleared by auto mode's safety classifier. The classifier is
+# an extra model request Claude Code does not log. Only checks the timing proxy saw are
+# counted here, timed exactly, with the rest of the call as "tool". A checked call with no
+# proxy-timed check counts as "tool" entirely: counting all of it as check time (command
+# run included) overstated the check, e.g. on days with Claude Opus, checked out of sight.
+CATEGORIES = ["generation", "first_token", "approval", "auto_check", "tool", "overhead", "idle"]
 PRIORITY = {name: index for index, name in enumerate(CATEGORIES)}
 
 
@@ -36,6 +43,41 @@ def duration(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if value >= 0 and value == value and value != float("inf") else None
+
+
+# Shell words that only set up the real command; skipped when naming a Bash call.
+SETUP_WORDS = {"cd", "export", "source", ".", "set", "env", "sudo", "time", "nohup", "command"}
+# Programs whose subcommand says what happened (git push vs git status).
+SUBCOMMAND_PROGRAMS = {"git", "gh", "npm", "npx", "pnpm", "yarn", "pip", "pip3", "uv", "docker", "kubectl", "brew", "cargo", "go", "make"}
+MAX_TOOL_CALLS = 4000
+
+
+def command_name(command: Any) -> str | None:
+    """The program a Bash call ran (mv, rm, git push), never its arguments."""
+    if not isinstance(command, str):
+        return None
+    for part in re.split(r"&&|\|\||;|\||\n", command):
+        words = []
+        for word in part.strip().split():
+            assignment = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=(.*)", word)
+            if assignment and assignment.group(1).startswith("$("):  # DIR=$(mktemp -d) ran mktemp
+                words.append(assignment.group(1)[2:])
+            elif not assignment:
+                words.append(word)
+        if words and words[0] in ("[", "[["):
+            words[0] = "test"
+        if words and words[0] in ("for", "while", "until"):  # a shell loop, often polling until something is ready
+            return f"{words[0]} loop"
+        while words and words[0] in SETUP_WORDS:
+            words = words[1:] if words[0] not in ("cd", "source", ".") else []
+        if not words:
+            continue
+        program = words[0].rsplit("/", 1)[-1].strip("()'\"")
+        if not program or program.startswith("-") or not re.fullmatch(r"[\w.+-]+", program):
+            continue
+        sub = words[1] if len(words) > 1 and program in SUBCOMMAND_PROGRAMS and re.fullmatch(r"[a-z][\w-]*", words[1]) else None
+        return f"{program} {sub}" if sub else program
+    return None
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -144,6 +186,8 @@ def stream_requests(records: list[dict[str, Any]],
             item["seen"].add(key)
             item["blocks"].append({"type": block.get("type"), "id": block_id,
                                    "name": block.get("name") if isinstance(block.get("name"), str) else None,
+                                   "command": command_name((block.get("input") or {}).get("command"))
+                                   if block.get("type") == "tool_use" and isinstance(block.get("input"), dict) else None,
                                    "record": record})
     requests = []
     for item in responses.values():
@@ -173,6 +217,8 @@ def stream_requests(records: list[dict[str, Any]],
             "cache_read_tokens": count(item["usage"].get("cache_read_input_tokens")),
             "tool_uses": [(block["id"], block["name"], timestamp_ms(block["record"].get("timestamp")))
                           for block in item["blocks"] if block["type"] == "tool_use" and block["id"]],
+            "tool_commands": {block["id"]: block["command"] for block in item["blocks"]
+                              if block["type"] == "tool_use" and block["id"] and block.get("command")},
             "server": server_split(proxy[item["id"]], request) if proxy and item["id"] in proxy else None,
         })
     for request in requests:
@@ -326,6 +372,68 @@ def server_summary(requests: list[dict[str, Any]]) -> dict[str, Any] | None:
     return summary
 
 
+def side_requests(records: list[dict[str, Any]],
+                  proxy: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Proxied requests with no response in this transcript (the classifier and other
+    side calls), with their model and output tokens, limited to this session when the
+    proxy saw its ID."""
+    if not proxy:
+        return []
+    logged = {message["id"] for record in records if record.get("type") == "assistant"
+              if isinstance(message := record.get("message"), dict) and isinstance(message.get("id"), str)}
+    sessions = {record["sessionId"] for record in records if isinstance(record.get("sessionId"), str)}
+    calls = []
+    for message_id, request in proxy.items():
+        if message_id in logged or not isinstance(request, dict):
+            continue
+        owner = request.get("claude_session_id")
+        if owner and sessions and owner not in sessions:
+            continue
+        start, end = duration(request.get("received_ms")), duration(request.get("end_ms"))
+        if start is not None and end is not None and end >= start:
+            usage = request.get("usage") if isinstance(request.get("usage"), dict) else {}
+            model = request.get("model") or request.get("request_model")
+            calls.append({"start": start, "end": end,
+                          "model": model if isinstance(model, str) and model else "unknown model",
+                          "output_tokens": count(usage.get("output_tokens"))})
+    return sorted(calls, key=lambda call: (call["start"], call["end"]))
+
+
+def check_summary(tools: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Auto-checked tool calls next to calls of the same tools that skipped the check:
+    the gap between the two is roughly what the safety check costs per call. With the
+    proxy, each checked call splits into the check (per check model) and the command."""
+    checked = [tool for tool in tools if tool["approval"] == "auto-mode check"]
+    if not checked:
+        return None
+    names = {tool["name"] for tool in checked}
+    unchecked = [tool for tool in tools if tool["name"] in names and tool["approval"] == "rule"]
+
+    def p50(items: list[dict[str, Any]], key: str = "duration_ms") -> float | None:
+        return percentile([item[key] for item in items if item.get(key) is not None], 0.5)
+
+    measured = [tool for tool in checked if tool.get("check_ms") is not None]
+    by_model: defaultdict[str, dict[str, list]] = defaultdict(lambda: {"tools": [], "requests": []})
+    for tool in measured:
+        by_model[tool["check_model"]]["tools"].append(tool)
+        for request in tool["checks"]:
+            by_model[request["model"]]["requests"].append(request)
+    models = sorted(({"model": model, "tool_calls": len(entry["tools"]), "requests": len(entry["requests"]),
+                      "request_p50_ms": p50(entry["requests"], "ms"),
+                      "output_tokens_p50": p50(entry["requests"], "output_tokens"),
+                      "check_p50_ms": p50(entry["tools"], "check_ms"),
+                      "check_total_ms": sum(tool["check_ms"] for tool in entry["tools"]),
+                      "run_p50_ms": p50(entry["tools"], "run_ms")}
+                     for model, entry in by_model.items()), key=lambda item: -item["check_total_ms"])
+    return {"checked": len(checked), "checked_p50_ms": p50(checked),
+            "unchecked": len(unchecked), "unchecked_p50_ms": p50(unchecked),
+            "measured": len(measured), "check_p50_ms": p50(measured, "check_ms"),
+            "check_total_ms": sum(tool["check_ms"] for tool in measured),
+            "run_p50_ms": p50(measured, "run_ms"),
+            "run_total_ms": sum(tool["run_ms"] for tool in measured),
+            "by_model": models}
+
+
 def stream_latency(records: list[dict[str, Any]], label: str,
                    proxy: dict[str, dict[str, Any]] | None = None,
                    now_ms: float | None = None) -> dict[str, Any]:
@@ -342,6 +450,8 @@ def stream_latency(records: list[dict[str, Any]], label: str,
         span = (span[0], now_ms)
     tools: list[dict[str, Any]] = []
     seen_tools: set[str] = set()
+    side_calls = [call for call in side_requests(records, proxy)
+                  if span and call["start"] < span[1] and call["end"] > span[0]]
     for request in requests:
         request["tool_uses"] = [use for use in request["tool_uses"]
                                 if use[0] not in seen_tools and not seen_tools.add(use[0])]
@@ -354,13 +464,37 @@ def stream_latency(records: list[dict[str, Any]], label: str,
             ended = result.get("end_ms")
             duration = ended - started if ended is not None and started is not None and ended >= started else None
             approved = approval_kind(result.get("approval", {}))
-            tools.append({"name": name or "tool", "duration_ms": duration, "approval": approved,
-                          "error": result.get("error", False)})
-            if duration is not None:
-                intervals.append((started, ended, "approval" if approved == "you" else "tool", name or "tool"))
+            tool = {"name": name or "tool", "command": request["tool_commands"].get(tool_id),
+                    "start_ms": started, "duration_ms": duration, "approval": approved,
+                    "error": result.get("error", False), "check_ms": None,
+                    "check_model": None, "checks": [], "run_ms": None}
+            tools.append(tool)
+            if duration is None:
+                continue
+            if approved == "you":
+                intervals.append((started, ended, "approval", tool["name"]))
+            elif approved != "auto-mode check":
+                intervals.append((started, ended, "tool", tool["name"]))
+            else:
+                checks = [{**call, "start": max(call["start"], started), "end": min(call["end"], ended)}
+                          for call in side_calls if call["start"] < ended and call["end"] > started]
+                if checks:  # timed by the proxy: the check itself (per model), then the command
+                    intervals.append((started, ended, "tool", tool["name"]))
+                    intervals += [(call["start"], call["end"], "auto_check", f"auto-mode check · {call['model']}")
+                                  for call in checks]
+                    tool["check_ms"] = partition([(call["start"], call["end"], "auto_check") for call in checks],
+                                                 (started, ended))["auto_check"]
+                    tool["run_ms"] = duration - tool["check_ms"]
+                    tool["checks"] = [{"model": call["model"], "ms": call["end"] - call["start"],
+                                       "output_tokens": call["output_tokens"]} for call in checks]
+                    models = [call["model"] for call in checks]
+                    tool["check_model"] = max(dict.fromkeys(models), key=models.count)
+                else:  # check not seen by the proxy (e.g. Claude Opus, checked at Anthropic): the
+                    # check's share is unknown, so count the call as a command rather than as all check
+                    intervals.append((started, ended, "tool", tool["name"]))
         request["tools"] = [tool["name"] for tool in tools[-len(request["tool_uses"]):]] if request["tool_uses"] else []
         request["tool_ms"] = sum(tool["duration_ms"] or 0 for tool in tools[-len(request["tool_uses"]):]) if request["tool_uses"] else 0
-        del request["tool_uses"]
+        del request["tool_uses"], request["tool_commands"]
     totals, segments = sweep(intervals, span) if span else (dict.fromkeys(CATEGORIES, 0.0), [])
     by_tool: defaultdict[str, dict[str, Any]] = defaultdict(lambda: {"count": 0, "duration_ms": 0.0, "durations": []})
     for tool in tools:
@@ -394,14 +528,33 @@ def stream_latency(records: list[dict[str, Any]], label: str,
         "tokens_per_s_p50": percentile(speeds, 0.5),
         "tool_count": len(tools),
         "tool_summary": tool_summary[:12],
+        "tool_calls": tool_calls(tools, span),
         "approvals": {kind: sum(1 for tool in tools if tool["approval"] == kind)
                       for kind in ("you", "auto-mode check", "rule", "unknown")},
         "tool_errors": sum(1 for tool in tools if tool["error"]),
+        "auto_check": check_summary(tools),
         "server_side": server_summary(requests),
         "requests": requests[-60:],
         "_samples": [(request["model"], request["ttft_ms"] if request["ttft_measured"] else None,
                       request["tokens_per_s"]) for request in requests],
     }
+
+
+def tool_calls(tools: list[dict[str, Any]], span: tuple[float, float] | None) -> dict[str, Any] | None:
+    """Compact per-call rows so the page can list tool calls for any time window:
+    [offset ms, duration ms, label index, check ms or null, approval index]."""
+    if not span:
+        return None
+    labels: dict[str, int] = {}
+    approvals = ["you", "auto-mode check", "rule", "unknown"]
+    rows = [[round(tool["start_ms"] - span[0]), round(tool["duration_ms"]),
+             labels.setdefault(f"{tool['name']}\u0000{tool['command'] or ''}", len(labels)),
+             None if tool["check_ms"] is None else round(tool["check_ms"]),
+             approvals.index(tool["approval"]) if tool["approval"] in approvals else 3]
+            for tool in tools if tool["start_ms"] is not None and tool["duration_ms"] is not None]
+    rows.sort(key=lambda row: row[0])
+    return {"start_ms": span[0], "labels": [label.split("\u0000") for label in labels],
+            "approvals": approvals, "rows": rows[-MAX_TOOL_CALLS:], "truncated": len(rows) > MAX_TOOL_CALLS}
 
 
 def session_latency(streams: list[tuple[str, list[dict[str, Any]]]],

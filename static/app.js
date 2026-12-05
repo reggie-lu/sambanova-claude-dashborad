@@ -124,7 +124,7 @@ function timingBox(session, disclosureKey = session.id || "timing") {
 const LATENCY_PARTS = [
   ["first_token", "Waiting for first token", "Request sent until the first token arrived: network, provider queue and prefill combined"],
   ["generation", "Generating", "First token until the response finished streaming"],
-  ["tool", "Running tools", "Tool started until its result arrived; includes auto-mode permission checks"],
+  ["tool", "Tool calls", "From the tool call until its result came back: auto mode's safety check, when there is one, plus the command itself. The darker share is the check, as timed by the timing proxy; checked calls it didn't see (no proxy, or Claude Opus) count as the command"],
   ["approval", "Waiting for your approval", "Tool calls you approved by hand, from request to result"],
   ["overhead", "Claude Code overhead", "Inside a turn but outside model and tool time: hooks, context assembly, retries"],
 ];
@@ -133,20 +133,36 @@ function timeOfDay(milliseconds) {
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toLocaleTimeString() : "—";
 }
 
+// Tool calls run from call to result; auto-checked time ("auto_check") is a share inside them.
+function partMs(breakdown = {}, key) {
+  return key === "tool" ? (breakdown.tool || 0) + (breakdown.auto_check || 0) : (breakdown[key] || 0);
+}
+
+function activeMs(breakdown = {}) {
+  return LATENCY_PARTS.reduce((sum, [key]) => sum + partMs(breakdown, key), 0);
+}
+
+function checkShare(breakdown = {}, measured) {
+  const tools = partMs(breakdown, "tool");
+  if (!(breakdown.auto_check > 0) || !tools) return "";
+  return ` <small class="check-share" title="${measured ? "The safety check itself, timed by the proxy" : "Whole tool calls that waited for auto mode's safety check (check + run); the timing proxy splits out the check itself"}">of which ${measured ? "auto-mode check" : "auto-checked"} ${Math.round(breakdown.auto_check / tools * 100)}%</small>`;
+}
+
 function latencyBar(breakdown = {}, label) {
-  const active = LATENCY_PARTS.reduce((sum, [key]) => sum + (breakdown[key] || 0), 0);
+  const active = activeMs(breakdown);
   if (!active) return `<div class="latency-track"><span class="timing-unavailable">No active time recorded</span></div>`;
-  const parts = LATENCY_PARTS.filter(([key]) => breakdown[key] > 0).map(([key, name]) => {
-    const pct = breakdown[key] / active * 100;
-    return `<span class="lat-${key}" style="width:${pct.toFixed(3)}%" title="${escapeHtml(`${name}: ${durationText(breakdown[key])} (${pct.toFixed(1)}%)`)}"></span>`;
-  }).join("");
-  const description = LATENCY_PARTS.map(([key, name]) => `${name} ${durationText(breakdown[key] || 0)}`).join(", ");
+  const span = (key, ms, title) => ms > 0
+    ? `<span class="lat-${key}" style="width:${(ms / active * 100).toFixed(3)}%" title="${escapeHtml(`${title}: ${durationText(ms)} (${(ms / active * 100).toFixed(1)}%)`)}"></span>` : "";
+  const parts = LATENCY_PARTS.map(([key, name]) => key === "tool"
+    ? span("auto_check", breakdown.auto_check || 0, `${name} · auto-checked`) + span("tool", breakdown.tool || 0, name)
+    : span(key, breakdown[key] || 0, name)).join("");
+  const description = LATENCY_PARTS.map(([key, name]) => `${name} ${durationText(partMs(breakdown, key))}`).join(", ");
   return `<div class="latency-track" role="img" aria-label="${escapeHtml(`${label}: ${description}`)}">${parts}</div>`;
 }
 
 function pctOf(breakdown, key) {
-  const active = LATENCY_PARTS.reduce((sum, [part]) => sum + (breakdown[part] || 0), 0);
-  return active ? `${((breakdown[key] || 0) / active * 100).toFixed(0)}%` : "—";
+  const active = activeMs(breakdown);
+  return active ? `${(partMs(breakdown, key) / active * 100).toFixed(0)}%` : "—";
 }
 
 function rate(value) {
@@ -172,7 +188,8 @@ function serverSplit(server) {
 
 const timelineViews = new Map();
 const lastRendered = new Map();
-const PART_NAMES = Object.fromEntries([...LATENCY_PARTS.map(([key, name]) => [key, name]), ["idle", "Idle"]]);
+const PART_NAMES = Object.fromEntries([...LATENCY_PARTS.map(([key, name]) => [key, name]),
+  ["auto_check", "Tool call (auto-checked)"], ["idle", "Idle"]]);
 const WINDOWS = [["900000", "Last 15 min"], ["3600000", "Last hour"], ["21600000", "Last 6 hours"], ["all", "Whole session"]];
 
 function laneSegments(stream) {
@@ -218,16 +235,68 @@ function buildAxis(lanes, from, to, collapse) {
   return {x, pieces};
 }
 
-function timelineBox(session, disclosureKey) {
+// The window picked above the timeline, shared by the timeline and the breakdown under it.
+function timelineWindow(session, disclosureKey) {
   const latency = session.latency;
   const streams = [latency?.main, ...(latency?.subagents || [])].filter((stream) => stream?.timeline
     && Number.isFinite(stream.timeline.start_ms) && Number.isFinite(stream.timeline.end_ms));
-  if (!streams.length) return "";
+  if (!streams.length) return null;
   const live = Boolean(latency.main?.timeline?.live);
   const view = timelineViews.get(disclosureKey) || {win: live ? "900000" : "all", collapse: true};
   const end = Math.max(...streams.map((stream) => stream.timeline.end_ms));
   const sessionStart = Math.min(...streams.map((stream) => stream.timeline.start_ms));
   const from = view.win === "all" ? sessionStart : Math.max(sessionStart, end - Number(view.win));
+  return {streams, live, view, end, from};
+}
+
+// Per-part totals for the stretch of a stream's timeline between from and to.
+function windowBreakdown(stream, from, to) {
+  const totals = {};
+  for (const seg of laneSegments(stream)) {
+    const overlap = Math.min(seg.end, to) - Math.max(seg.start, from);
+    if (overlap > 0) totals[seg.category] = (totals[seg.category] || 0) + overlap;
+  }
+  return totals;
+}
+
+// Tool calls that overlap the window, grouped by tool and program (mv, rm, git push), slowest first.
+function windowToolCalls(calls, from, to) {
+  if (!calls || !Array.isArray(calls.rows)) return [];
+  const groups = new Map();
+  for (const row of calls.rows) {
+    if (!Array.isArray(row) || !Number.isFinite(row[0]) || !Number.isFinite(row[1]) || row[1] < 0) continue;
+    const start = calls.start_ms + row[0];
+    const overlap = Math.min(start + row[1], to) - Math.max(start, from);
+    if (overlap <= 0 && !(row[1] === 0 && start >= from && start <= to)) continue;
+    const [tool, command] = calls.labels?.[row[2]] || ["tool", ""];
+    const key = `${tool}\u0000${command}`;
+    const group = groups.get(key) || {tool, command, count: 0, total: 0, durations: [], check: 0, checked: 0};
+    group.count += 1;
+    group.total += Math.max(overlap, 0);
+    group.durations.push(row[1]);
+    if (Number.isFinite(row[3])) { group.check += row[3]; group.checked += 1; }
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((group) => {
+    const sorted = group.durations.sort((a, b) => a - b);
+    return {...group, p50: sorted[Math.ceil(sorted.length / 2) - 1], max: sorted[sorted.length - 1]};
+  }).sort((a, b) => b.total - a.total);
+}
+
+function toolCallsBox(calls, from, to, scope) {
+  const groups = windowToolCalls(calls, from, to);
+  if (!groups.length) return calls ? `<div class="tool-calls-box"><h4>Tool calls · ${escapeHtml(scope)}</h4><p class="subtle">No tool calls in this window.</p></div>` : "";
+  const shown = groups.slice(0, 15);
+  const total = groups.reduce((sum, group) => sum + group.count, 0);
+  const rows = shown.map((group) => `<tr><th scope="row">${escapeHtml(group.tool)}</th><td>${group.command ? `<code>${escapeHtml(group.command)}</code>` : "—"}</td><td>${ints(group.count)}</td><td>${durationText(group.total)}</td><td>${durationText(group.p50)}</td><td>${durationText(group.max)}</td><td>${group.checked ? `${durationText(group.check)}<small> · ${ints(group.checked)} checked</small>` : "—"}</td></tr>`).join("");
+  return `<div class="tool-calls-box"><h4>Tool calls · ${escapeHtml(scope)} · ${ints(total)} calls${calls.truncated ? " · older calls not kept" : ""}</h4><div class="table-scroll"><table class="latency-table"><thead><tr><th scope="col">Tool</th><th scope="col">Command</th><th scope="col">Calls</th><th scope="col">Time in window</th><th scope="col">p50</th><th scope="col">Slowest</th><th scope="col">Safety check</th></tr></thead><tbody>${rows}</tbody></table></div>${groups.length > shown.length ? `<small class="subtle">${groups.length - shown.length} more kinds of call not shown</small>` : ""}</div>`;
+}
+
+function timelineBox(session, disclosureKey) {
+  const latency = session.latency;
+  const win = timelineWindow(session, disclosureKey);
+  if (!win) return "";
+  const {streams, live, view, end, from} = win;
   // The main agent always shows; subagents only when they did something in the window.
   const visible = streams.map((stream) => [stream, laneSegments(stream)])
     .filter(([stream, segs], index) => index === 0 || segs.some((seg) => seg.category !== "idle" && seg.end > from && seg.start < end));
@@ -274,37 +343,68 @@ function onTimelineChange(event) {
   rerenderSessions();
 }
 
+function autoCheckStat(check) {
+  if (!check) return "";
+  const models = (check.by_model || []).map((row) => row.model).join(", ");
+  const measured = check.measured
+    ? `the check alone p50 ${durationText(check.check_p50_ms)}${models ? ` (${escapeHtml(models)})` : ""}, timed by the proxy on ${ints(check.measured)} calls`
+    : check.unchecked
+      ? `same tools without the check: ${durationText(check.unchecked_p50_ms)} p50 (${ints(check.unchecked)} calls)`
+      : "no unchecked calls of the same tools to compare";
+  return `<div title="Auto mode asks a model whether each command is safe before running it. That request isn't in Claude Code's log; the timing proxy can time it."><span>Auto-mode check</span><b>${durationText(check.checked_p50_ms)}</b><small>p50 per checked tool call, call to result · ${ints(check.checked)} calls · ${measured}</small></div>`;
+}
+
+// Inside auto-checked tool calls: the safety check per check model, then the command itself.
+function checkBreakdown(check) {
+  if (!check) return "";
+  if (!check.measured) {
+    return `<div class="check-breakdown"><h4>Inside tool calls</h4><p class="subtle">${ints(check.checked)} tool calls waited for auto mode's safety check (p50 ${durationText(check.checked_p50_ms)}, call to result). Run Claude Code through the timing proxy to split each into the check model's time and the command's own time.</p></div>`;
+  }
+  const rows = (check.by_model || []).map((row) => {
+    const retries = row.requests - row.tool_calls;
+    return `<tr><th scope="row"><i class="lat-dot lat-auto_check" aria-hidden="true"></i>Safety check</th><td>${escapeHtml(row.model)}</td><td>${ints(row.tool_calls)}</td><td>${ints(row.requests)}${retries > 0 ? `<small> · ${ints(retries)} extra</small>` : ""}</td><td>${durationText(row.check_p50_ms)}</td><td>${durationText(row.check_total_ms)}</td><td>${durationText(row.request_p50_ms)} per request · ${row.output_tokens_p50 == null ? "—" : ints(row.output_tokens_p50)} output tokens p50</td></tr>`;
+  }).join("");
+  return `<div class="check-breakdown"><h4>Inside tool calls · ${ints(check.measured)} timed by the proxy</h4><div class="table-scroll"><table class="latency-table"><thead><tr><th scope="col">Part</th><th scope="col">Model</th><th scope="col">Tool calls</th><th scope="col">Requests</th><th scope="col">p50 per tool call</th><th scope="col">Total</th><th scope="col">Per check request</th></tr></thead><tbody>${rows}<tr><th scope="row"><i class="lat-dot lat-tool" aria-hidden="true"></i>Running the command</th><td>—</td><td>${ints(check.measured)}</td><td>—</td><td>${durationText(check.run_p50_ms)}</td><td>${durationText(check.run_total_ms)}</td><td>Call to result, minus the check</td></tr></tbody></table></div></div>`;
+}
+
 function latencyBox(session, disclosureKey) {
   const latency = session.latency;
   if (!latency) return "";
   const main = latency.main;
-  const breakdown = main.breakdown_ms;
-  const active = LATENCY_PARTS.reduce((sum, [key]) => sum + (breakdown[key] || 0), 0);
-  const bottleneck = active > 0 ? LATENCY_PARTS.reduce((best, part) => (breakdown[part[0]] || 0) > (breakdown[best[0]] || 0) ? part : best) : [null, "—"];
+  const win = timelineWindow(session, disclosureKey);
+  const windowed = Boolean(win && win.view.win !== "all" && main.timeline);
+  const breakdown = windowed ? windowBreakdown(main, win.from, win.end) : main.breakdown_ms;
+  const scope = windowed ? (WINDOWS.find(([value]) => value === win.view.win)?.[1] || "Window") : "Whole session";
+  const cut = windowed && main.timeline.truncated && main.timeline.start_ms + (main.timeline.segments[0]?.[0] || 0) > win.from;
+  const active = activeMs(breakdown);
+  const bottleneck = active > 0 ? LATENCY_PARTS.reduce((best, part) => partMs(breakdown, part[0]) > partMs(breakdown, best[0]) ? part : best) : [null, "—"];
   const approvals = main.approvals;
   const tools = main.tool_summary.map((tool) => `<tr><th scope="row">${escapeHtml(tool.name)}</th><td>${ints(tool.count)}</td><td>${durationText(tool.duration_ms)}</td><td>${durationText(tool.p50_ms)}</td><td>${durationText(tool.max_ms)}</td></tr>`).join("");
   const subagents = latency.subagents.map((agent) => `<div class="latency-agent"><div><b>${escapeHtml(agent.label)}</b><small>${agent.request_count} requests · ${agent.tool_count} tool calls · TTFT p50 ${durationText(agent.ttft_p50_ms)} · ${rate(agent.tokens_per_s_p50)}</small></div>${latencyBar(agent.breakdown_ms, agent.label)}</div>`).join("");
   const requests = [...(main.requests || [])].reverse().map((request) => `<tr><td>${escapeHtml(timeOfDay(request.request_ms ?? request.end_ms))}</td><td>${escapeHtml(request.model)}</td><td>${request.ttft_ms == null ? "—" : `${request.ttft_measured ? "" : "≤ "}${durationText(request.ttft_ms)}`}</td><td>${durationText(request.generation_ms)}</td><td>${ints(request.output_tokens)}</td><td>${rate(request.tokens_per_s)}</td><td>${request.input_tokens ? `${(request.cache_read_tokens / request.input_tokens * 100).toFixed(0)}%` : "—"}</td><td>${request.server ? `${durationText(request.server.upstream_ttft_ms)}${request.server.server_ttft_ms != null ? ` · server ${durationText(request.server.server_ttft_ms)}` : ""}` : "—"}</td><td>${request.tools.length ? `${escapeHtml(request.tools.join(", "))} · ${durationText(request.tool_ms)}` : "—"}</td></tr>`).join("");
   const openKey = `${disclosureKey}-latency`;
   return `<section class="latency-box" aria-label="Where the time went">
-    <div class="timing-heading"><h3>Where the time went</h3><span>${durationText(active)} active · ${durationText(breakdown.idle)} idle between turns</span></div>
+    <div class="timing-heading"><h3>Where the time went</h3><span>${windowed ? `${escapeHtml(scope)} · ` : ""}${durationText(active)} active · ${durationText(breakdown.idle)} idle between turns</span></div>
     ${timelineBox(session, disclosureKey)}
-    <div class="latency-legend">${LATENCY_PARTS.map(([key, name, help]) => `<span title="${escapeHtml(help)}"><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name} <b>${durationText(breakdown[key] || 0)}</b> <small>${pctOf(breakdown, key)}</small></span>`).join("")}</div>
-    <div class="tl-head"><b>Whole session</b><span class="subtle">Main agent active time by share</span></div>
+    <div class="latency-legend">${LATENCY_PARTS.map(([key, name, help]) => `<span title="${escapeHtml(help)}"><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name} <b>${durationText(partMs(breakdown, key))}</b> <small>${pctOf(breakdown, key)}</small>${key === "tool" ? checkShare(breakdown, main.auto_check?.measured > 0) : ""}</span>`).join("")}</div>
+    <div class="tl-head"><b>${escapeHtml(scope)}</b><span class="subtle">Main agent active time by share${windowed ? " · follows the timeline window" : ""}${cut ? " · older activity not kept, so this covers less than the window" : ""}</span></div>
     ${latencyBar(breakdown, "Main agent active time")}
+    ${toolCallsBox(main.tool_calls, win ? win.from : -Infinity, win ? win.end : Infinity, scope)}
     <div class="latency-stats">
       <div><span>Bottleneck</span><b>${escapeHtml(bottleneck[1])}</b><small>${bottleneck[0] ? `${pctOf(breakdown, bottleneck[0])} of active time` : "No active time recorded"}</small></div>
       <div><span>Time to first token</span><b>${durationText(main.ttft_p50_ms)}</b><small>p50 · p90 ${durationText(main.ttft_p90_ms)} · ${main.ttft_samples} measured</small></div>
       <div><span>Decode speed</span><b>${rate(main.tokens_per_s_p50)}</b><small>p50 output tokens per generating second</small></div>
       <div><span>Model requests</span><b>${ints(main.request_count)}</b><small>${Object.entries(main.models).map(([model, count]) => `${model} ${count}`).join(" · ")}</small></div>
       <div><span>Tool calls</span><b>${ints(main.tool_count)}</b><small>Approved by rule ${approvals.rule} · auto-mode ${approvals["auto-mode check"]} · you ${approvals.you}${main.tool_errors ? ` · ${main.tool_errors} errors` : ""}</small></div>
+      ${autoCheckStat(main.auto_check)}
     </div>
+    ${checkBreakdown(main.auto_check)}
     ${serverSplit(main.server_side)}
     ${subagents ? `<div class="latency-agents"><h4>Subagents · run alongside the main agent</h4>${subagents}</div>` : ""}
     <details class="timing-details" data-disclosure="${escapeHtml(openKey)}" ${disclosureStates.get(openKey) ? "open" : ""}><summary>Tools, requests and how this is measured</summary>
       ${tools ? `<div class="table-scroll"><table class="latency-table"><thead><tr><th scope="col">Tool</th><th scope="col">Calls</th><th scope="col">Total</th><th scope="col">p50</th><th scope="col">Slowest</th></tr></thead><tbody>${tools}</tbody></table></div>` : ""}
       <div class="table-scroll latency-requests" data-scroll="latency-${escapeHtml(disclosureKey)}"><table class="latency-table"><thead><tr><th scope="col">Sent</th><th scope="col">Model</th><th scope="col">First token</th><th scope="col">Generating</th><th scope="col">Output</th><th scope="col">Speed</th><th scope="col">Cached</th><th scope="col">Upstream first token</th><th scope="col">Tools</th></tr></thead><tbody>${requests}</tbody></table></div>
-      <p class="timing-note">Measured by the client from Claude Code's own log timestamps; each instant counts once, using the order in the legend. Time to first token combines network, provider queue and prefill; Claude Code doesn't record the provider's server-side split. "≤" marks responses that began with text, where only an upper bound is known. Tool time includes auto-mode permission checks, which are model calls themselves. Totals per tool add overlapping calls; the bar does not.</p>
+      <p class="timing-note">Measured by the client from Claude Code's own log timestamps; each instant counts once, using the order in the legend. Time to first token combines network, provider queue and prefill; Claude Code doesn't record the provider's server-side split. "≤" marks responses that began with text, where only an upper bound is known. Tool calls run from the call until the result came back, including auto mode's safety check, which is a model request Claude Code doesn't log; the darker share is that check where the timing proxy timed it; checked calls it didn't see count as the command. Totals per tool add overlapping calls; the bar does not.</p>
     </details>
   </section>`;
 }
@@ -312,11 +412,12 @@ function latencyBox(session, disclosureKey) {
 function renderLatencyComparison(rows) {
   const body = document.getElementById("latencyRows");
   if (!body) return;
-  body.innerHTML = rows.map((row) => `<tr><th scope="row"><span class="provider-chip ${row.provider}">${row.provider === "sambanova" ? "SambaNova" : row.provider === "claude" ? "Claude" : "Other"}</span>${escapeHtml(row.model)}</th><td>${ints(row.requests)}<small> · ${row.sessions} sessions</small></td><td>${durationText(row.ttft_p50_ms)}</td><td>${durationText(row.ttft_p90_ms)}</td><td>${rate(row.tokens_per_s_p50)}</td><td class="latency-share">${latencyBar(row.breakdown_ms, row.model)}<small>${LATENCY_PARTS.map(([key, name]) => `<span class="share-item"><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name} ${pctOf(row.breakdown_ms, key)}</span>`).join("")}</small></td></tr>`).join("")
+  body.innerHTML = rows.map((row) => `<tr><th scope="row"><span class="provider-chip ${row.provider}">${row.provider === "sambanova" ? "SambaNova" : row.provider === "claude" ? "Claude" : "Other"}</span>${escapeHtml(row.model)}</th><td>${ints(row.requests)}<small> · ${row.sessions} sessions</small></td><td>${durationText(row.ttft_p50_ms)}</td><td>${durationText(row.ttft_p90_ms)}</td><td>${rate(row.tokens_per_s_p50)}</td><td class="latency-share">${latencyBar(row.breakdown_ms, row.model)}<small>${LATENCY_PARTS.map(([key, name]) => `<span class="share-item"><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name} ${pctOf(row.breakdown_ms, key)}${key === "tool" ? checkShare(row.breakdown_ms, false) : ""}</span>`).join("")}</small></td></tr>`).join("")
     || '<tr><td colspan="6" class="empty">No timed model requests yet.</td></tr>';
   const legend = document.getElementById("latencyLegend");
   if (legend && !legend.innerHTML) legend.innerHTML = LATENCY_PARTS.map(([key, name, help]) =>
     `<div><dt><i class="lat-dot lat-${key}" aria-hidden="true"></i>${name}</dt><dd>${help}.</dd></div>`).join("")
+    + '<div><dt><i class="lat-dot lat-auto_check" aria-hidden="true"></i>Darker share of tool calls</dt><dd>Calls that waited for auto mode\'s safety check, an extra model request Claude Code doesn\'t log. With the timing proxy, only the check itself.</dd></div>'
     + '<div><dt><i class="lat-dot lat-idle-key" aria-hidden="true"></i>Idle (not in the bar)</dt><dd>Time between turns, such as waiting for your next message. Left out so the bar shows only working time.</dd></div>';
 }
 
